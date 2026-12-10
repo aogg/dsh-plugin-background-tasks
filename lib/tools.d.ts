@@ -14,7 +14,7 @@ import type { SandboxExecutionPolicy, SandboxMode } from '@deepseek-ai/dsh-sandb
 import type { ResolvedBackgroundTasksConfig } from './types.js';
 declare module '@deepseek-ai/dsh-jobs' {
     interface JobKindMap {
-        /** Background commands promoted by this plugin (`command-N` ids). */
+        /** Background commands promoted by this plugin (ids issued by ctx.jobs). */
         command: 'command';
     }
 }

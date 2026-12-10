@@ -21,6 +21,9 @@
       "patch": "./cordis.patch.yml"
     }
   },
+  "engines": {
+    "dsh": ">=0.1.6-alpha.0 <0.2.3-0"
+  },
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "test": "node tests/test-shell-exec.mjs && node tests/test-tool-execute.mjs"

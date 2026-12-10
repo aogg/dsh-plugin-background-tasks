@@ -61,7 +61,7 @@
 > 同步等待窗口是**部署级配置**（`waitMsBeforeAsync`，默认 10 秒），模型侧没有时机参数——这是刻意设计：时机决策权属于操作者。窗口内完成则内联返回；超窗或调用中止自动转入后台，结果经完成通知送达。
 
 - **同步完成**：返回退出码 + 合并输出（executor 负责输出预算与 spill 文件标注）；启动失败以 `killed` 结算并在 stderr 带错误，绝不悬挂。
-- **转入后台**：返回 `[Command moved to background]` 与 `JobId`（`command-N`），并附一行明确的反轮询指引——勿在通知到达前轮询，继续独立工作或结束本轮即可被完成通知自动唤醒；运行中的每次读取正文同样携带该提示，终态读取与官方 `[status: ...]` 收尾格式不受影响。此后用原生 `job_*` 工具管控，完成通知由 jobs 消费面自动投递。
+- **转入后台**：返回 `[Command moved to background]` 与注册表发放的 `JobId`（0.1.7+ 为 `<kind>-<short-uuid>`，旧版为 `command-N`），并附一行明确的反轮询指引——勿在通知到达前轮询，继续独立工作或结束本轮即可被完成通知自动唤醒；旧版 registry 下运行中的每次读取正文同样携带该提示（0.1.7+ 输出改由注册表泵入输出环，逐读提示由官方 `[status: ...]` 收尾格式承接），终态读取不受影响。此后用原生 `job_*` 工具管控，完成通知由 jobs 消费面自动投递。
 
 ---
 
@@ -93,6 +93,10 @@ dsh web
 **组合前提**：profile 需组合 `ctx.shell` 执行器（缺省 fail loud）、`@deepseek-ai/dsh-jobs-local` + `@deepseek-ai/dsh-tool-jobs`（jobs 缺省时调用即报错）；confining executor 在位时需 `ctx.sandboxPolicy`（缺失则加载即抛错，与原生 shell 工具同一判据）。
 
 **树外路径挂载的依赖解析**：插件以绝对路径挂载在宿主工作区之外时，Node 需要能从本目录解析 `@deepseek-ai/*` 运行时包。运行 `scripts/link-deps.ps1` 一次即可幂等建立指向 harness 工作区的 junction（要求 harness 已构建）。
+
+### DSH 版本兼容
+
+插件通过 `engines.dsh: ">=0.1.6-alpha.0 <0.2.3-0"` 声明支持范围，宿主在安装与 profile 启动时据此拒绝不兼容组合（声明了 `engines.dsh` 后不再回退 peerDependencies 判定）。**2026-12-10 起增加对 DSH 0.2.2-rc.5 的支持**（此前基线为 0.1.6-era jobs 契约）：0.1.7+ 的会话 id 归属、`output` 拉源输出环与工作目录服务按注册表形态运行时探测，旧版 `owner: Agent` + `readOutput` 钩子契约原样保留；job id 由注册表发放（0.1.7+ 为 `<kind>-<short-uuid>`），插件不自行构造。上界随下一版 DSH 实测后放宽。
 
 ### 零提示词的“无感化”使用体验（后台任务预设）
 

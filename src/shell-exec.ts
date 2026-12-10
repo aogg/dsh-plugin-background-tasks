@@ -144,3 +144,84 @@ export async function raceCompletion(
     }
   }
 }
+
+/**
+ * Whether the composed job registry is the session-scoped dialect (dsh 0.1.7+):
+ * ownership keyed by the session id string, creation provenance in
+ * `spec.toolCall`, and output pumped from `spec.output` pull sources. Earlier
+ * registries take the live Agent itself as `owner` and collect output through
+ * the producer's `readOutput` hook. `readAt` is a modern-only registry member,
+ * so its presence splits the two dialects without version parsing.
+ * @param jobs - the composed `ctx.jobs` service instance.
+ * @returns true for the session-scoped (0.1.7+) registry dialect.
+ */
+export function isSessionScopedJobRegistry(jobs: object): boolean {
+  return typeof (jobs as { readAt?: unknown }).readAt === 'function'
+}
+
+/** One offset read in the modern job-ring pull-source vocabulary (`JobSourceRead`). */
+export interface JobPullSourceRead {
+  text: string
+  nextOffset: number
+  lossy: boolean
+  spillPath?: string
+}
+
+/** One producer pull source the modern registry pumps into the job's output ring. */
+export interface JobPullSource {
+  /** Stream label; the consumer renders stderr chunks as one marked section. */
+  channel?: 'stdout' | 'stderr'
+  read(fromByte: number): JobPullSourceRead
+}
+
+/** Non-consuming offset readers exposed by modern executors (`ShellProcess.observed`). */
+interface ObservedStreams {
+  stdout?: { readFrom(fromByte: number): JobPullSourceRead }
+  stderr?: { readFrom(fromByte: number): JobPullSourceRead }
+}
+
+/**
+ * Build the modern job-ring pull sources over the process's non-consuming
+ * offset readers, so the registry pumps output without stealing bytes from the
+ * consuming `readOutput()` cursor the synchronous path uses. Executors that
+ * predate `ShellProcess.observed` yield no sources (the legacy `readOutput`
+ * hook stays the only output path there).
+ * @param running - the promoted background process handle.
+ * @returns one labeled source per captured stream; empty on legacy executors.
+ */
+export function shellJobOutputSources(running: ShellProcess): JobPullSource[] {
+  const observed = (running as { observed?: ObservedStreams }).observed
+  const sources: JobPullSource[] = []
+  if (observed?.stdout !== undefined) {
+    const reader = observed.stdout
+    sources.push({ channel: 'stdout', read: (fromByte) => reader.readFrom(fromByte) })
+  }
+  if (observed?.stderr !== undefined) {
+    const reader = observed.stderr
+    sources.push({ channel: 'stderr', read: (fromByte) => reader.readFrom(fromByte) })
+  }
+  return sources
+}
+
+/**
+ * Render the sandbox-denial flush appended to a promoted job's ring at
+ * settlement: the shared harness denial marker — plus, when this composition
+ * advertises the escalation surface, the shared same-turn escalation hint —
+ * so a promoted command's completion notice carries the same decision-point
+ * vocabulary as the synchronous path. `undefined` when the process was not
+ * denied.
+ * @param sandbox - the process's sandbox facts, stamped by confining executors at settlement.
+ * @param escalationAvailable - whether this composition advertises `sandbox_permissions`.
+ * @returns the flush chunk text, or `undefined` for a non-denied process.
+ */
+export function denialFlushText(
+  sandbox: ShellSandboxInfo | undefined,
+  escalationAvailable: boolean,
+): string | undefined {
+  if (sandbox?.denied !== true) return undefined
+  let text = `\n${sandboxDenialMarker(sandbox.mode)}`
+  if (escalationAvailable) {
+    text += `\n${escalationHintMarker('command')}`
+  }
+  return text
+}

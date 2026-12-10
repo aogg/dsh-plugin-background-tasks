@@ -35,7 +35,7 @@ export interface SyncCommandOutcome {
 /** Background acknowledgement: the command was handed to the `ctx.jobs` registry. */
 export interface BackgroundCommandOutcome {
   mode: 'background'
-  /** The `<kind>-N` id issued by ctx.jobs; collect with `job_output`, stop with `job_kill`. */
+  /** The registry-issued `<kind>-<id>` job id; collect with `job_output`, stop with `job_kill`. */
   jobId: string
   waitedMs: number
 }

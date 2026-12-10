@@ -1,10 +1,14 @@
 /**
  * Integration regression for the `run_command` orchestration layer: drives the
  * compiled lib/tools.js through a hand-built fake composition (shell, jobs,
- * shellEnv, approval fakes) and asserts the full execute() behavior — path
- * selection driven by the DEPLOYMENT wait window (the model has no timing
- * parameter), job registration shape, workdir/policy stamping, the escalation
- * flow through the REAL approveEscalation code, and fail-loud branches.
+ * shellEnv, workingDirectory, approval fakes) and asserts the full execute()
+ * behavior — path selection driven by the DEPLOYMENT wait window (the model
+ * has no timing parameter), job registration shape across BOTH supported job
+ * registry dialects (legacy Agent-owner + readOutput hook, dsh 0.1.7+
+ * session-id owner + output pull sources) and BOTH executor dialects (sync
+ * `start`, dsh 1.x-style async `execute`), workdir/policy stamping, the
+ * escalation flow through the REAL approveEscalation code, and fail-loud
+ * branches.
  *
  * Note: defineTool normalizes the per-property parameter dialect into
  * `{ type, properties, required }`, so parameter assertions read
@@ -32,7 +36,7 @@ async function test(name, fn) {
 // --- fakes -----------------------------------------------------------------
 
 /** Process handle fake; settle()/kill() resolve `done` exactly like the seam promises. */
-function makeProc({ output = '', exitCode = null, status = null, signal = null, sandbox } = {}) {
+function makeProc({ output = '', exitCode = null, status = null, signal = null, sandbox, observed } = {}) {
   let resolveDone
   const done = new Promise((resolve) => { resolveDone = resolve })
   const proc = {
@@ -41,6 +45,7 @@ function makeProc({ output = '', exitCode = null, status = null, signal = null, 
     signal,
     sandbox,
     done,
+    ...(observed !== undefined ? { observed } : {}),
     readOutput() { return { delta: output, lossy: false } },
     kill() {
       if (proc.status !== 'running') return false
@@ -60,7 +65,7 @@ function makeProc({ output = '', exitCode = null, status = null, signal = null, 
 function makeShell(nextProc) {
   const started = []
   const resolvedSpecs = []
-  return {
+  const shell = {
     started,
     resolvedSpecs,
     resolve(request) {
@@ -74,27 +79,51 @@ function makeShell(nextProc) {
       return proc
     },
   }
+  return shell
 }
 
-function makeJobs() {
+/** Shell fake in the dsh 0.0.1-rc.5+ dialect: async `execute`, no `start`. */
+function makeExecuteShell(nextProc) {
+  const shell = makeShell(nextProc)
+  delete shell.start
+  // `execute` is the spawner in this dialect: each call spawns one proc.
+  shell.execute = async () => {
+    const proc = nextProc()
+    shell.started.push(proc)
+    return proc
+  }
+  return shell
+}
+
+/**
+ * Job registry fake. The default shape is the legacy dialect (no `readAt`,
+ * `run()` called without a producer face); `modern: true` switches it to the
+ * 0.1.7+ session-scoped dialect (`readAt` present, `run(face)` receives a
+ * producer face whose `append` lands in `appended`).
+ */
+function makeJobs({ modern = false } = {}) {
   const started = []
-  return {
+  const appended = []
+  const registry = {
     started,
+    appended,
     start(spec) {
-      const hooks = spec.run()
-      const id = `command-${started.length + 1}`
-      started.push({ id, spec, hooks })
-      return id
+      const face = { id: `command-${started.length + 1}`, append: (text) => appended.push(text), updateProgress() {} }
+      const hooks = modern ? spec.run(face) : spec.run()
+      started.push({ id: face.id, spec, hooks })
+      return face.id
     },
   }
+  if (modern) registry.readAt = () => { throw new Error('readAt is dialect-detection only in this fake') }
+  return registry
 }
 
-function makeCtx({ shell, jobs = makeJobs(), shellEnv, approval } = {}) {
+function makeCtx({ shell, jobs = makeJobs(), shellEnv, approval, workingDirectory } = {}) {
   const registered = []
   const warnings = []
   // `null` means "service deliberately absent" (destructuring defaults would
   // resurrect makeJobs() on an explicit undefined).
-  const services = { jobs, shellEnv, approval }
+  const services = { jobs, shellEnv, approval, workingDirectory }
   const ctx = {
     shell,
     tools: {
@@ -121,6 +150,7 @@ function makeExec() {
     exec: {
       agent: { id: 'sess-A', session: { header: { cwd: 'D:\\DEEPSEEK' } } },
       callId: 'call-1',
+      rootCallId: 'root-1',
       signal: controller.signal,
     },
   }
@@ -260,6 +290,144 @@ await test('promoted job reads carry the pending hint until settlement', async (
   assert.ok(!hooks.readOutput().includes('Job still in progress'))
 })
 
+// --- modern registry dialect (dsh 0.1.7+ session-scoped) ----------------------
+
+await test('modern registry: session-id owner, toolCall provenance, and pumped output sources', async () => {
+  const streamText = 'step 1\n'
+  const shell = makeShell(() => makeProc({
+    output: streamText,
+    observed: {
+      stdout: { readFrom: (from) => ({ text: streamText.slice(from), nextOffset: streamText.length, lossy: false }) },
+      stderr: { readFrom: (from) => ({ text: ''.slice(from), nextOffset: 0, lossy: false }) },
+    },
+  }))
+  const { ctx, registered } = makeCtx({ shell, jobs: makeJobs({ modern: true }) })
+  registerBackgroundTools(ctx, { waitMsBeforeAsync: 25 }, NO_POLICY_SEAM)
+  const tool = registered.at(-1)
+  const { exec } = makeExec()
+  const out = await tool.execute({ command: 'long-build', description: 'build it' }, exec)
+  assert.ok(out.includes('[Command moved to background]'), out)
+  const job = ctx.get('jobs').started[0]
+  assert.equal(job.spec.kind, 'command')
+  assert.equal(job.spec.owner, exec.agent.id, 'modern registries fence ownership by session id')
+  assert.deepEqual(job.spec.toolCall, { callId: 'call-1', rootCallId: 'root-1' })
+  assert.deepEqual(job.spec.output.map((source) => source.channel), ['stdout', 'stderr'])
+  assert.deepEqual(job.spec.output[0].read(0), { text: 'step 1\n', nextOffset: 7, lossy: false })
+  // The cancel hook must still terminate the underlying process.
+  job.hooks.cancel('test')
+  assert.equal(shell.started[0].status, 'killed')
+})
+
+await test('modern registry: settlement denial flush lands in the job ring', async () => {
+  const shell = makeShell(() => makeProc({
+    output: '',
+    exitCode: 1,
+    sandbox: { mode: 'workspace-write', denied: true },
+    observed: {
+      stdout: { readFrom: (from) => ({ text: ''.slice(from), nextOffset: 0, lossy: false }) },
+      stderr: { readFrom: (from) => ({ text: ''.slice(from), nextOffset: 0, lossy: false }) },
+    },
+  }))
+  const { ctx, registered } = makeCtx({ shell, jobs: makeJobs({ modern: true }) })
+  registerBackgroundTools(ctx, { waitMsBeforeAsync: 25 }, confiningSeam())
+  const tool = registered.at(-1)
+  const { exec } = makeExec()
+  await tool.execute({ command: 'touch elsewhere' }, exec)
+  const jobs = ctx.get('jobs')
+  const job = jobs.started[0]
+  assert.equal(jobs.appended.length, 0, 'nothing to flush before settlement')
+  shell.started[0].settle()
+  await job.hooks.done
+  const flushed = jobs.appended.join('')
+  assert.ok(flushed.includes('[sandbox: file access denied under workspace-write mode]'))
+  assert.ok(flushed.includes('[sandbox: escalation available'), `missing escalation hint, got: ${flushed}`)
+})
+
+await test('modern registry: non-denied settlement flushes nothing', async () => {
+  const shell = makeShell(() => makeProc({ output: 'done\n' }))
+  const { ctx, registered } = makeCtx({ shell, jobs: makeJobs({ modern: true }) })
+  registerBackgroundTools(ctx, { waitMsBeforeAsync: 25 }, NO_POLICY_SEAM)
+  const tool = registered.at(-1)
+  const { exec } = makeExec()
+  await tool.execute({ command: 'long-build' }, exec)
+  const jobs = ctx.get('jobs')
+  const job = jobs.started[0]
+  shell.started[0].settle()
+  await job.hooks.done
+  assert.equal(jobs.appended.length, 0)
+})
+
+await test('working-directory service replaces the header-cwd default when composed', async () => {
+  const ensured = []
+  const workingDirectory = { ensure: async (agent) => { ensured.push(agent.id); return '/current/dir' } }
+  const shell = makeShell(() => makeProc())
+  const { ctx, registered } = makeCtx({ shell, workingDirectory })
+  registerBackgroundTools(ctx, { waitMsBeforeAsync: 25 }, NO_POLICY_SEAM)
+  const tool = registered.at(-1)
+  const { exec } = makeExec()
+  await tool.execute({ command: 'pwd' }, exec)
+  assert.deepEqual(ensured, [exec.agent.id])
+  assert.equal(shell.resolvedSpecs.at(-1).workdir, '/current/dir')
+})
+
+await test('header cwd still applies when no working-directory service is composed', async () => {
+  const shell = makeShell(() => makeProc())
+  const { ctx, registered } = makeCtx({ shell, workingDirectory: null })
+  registerBackgroundTools(ctx, { waitMsBeforeAsync: 25 }, NO_POLICY_SEAM)
+  const tool = registered.at(-1)
+  const { exec } = makeExec()
+  await tool.execute({ command: 'pwd' }, exec)
+  assert.equal(shell.resolvedSpecs.at(-1).workdir, 'D:\\DEEPSEEK')
+})
+
+// --- modern executor dialect (dsh 0.0.1-rc.5+ async execute) ------------------
+
+await test('executor without start() spawns through async execute and disarms the deadline', async () => {
+  const shell = makeExecuteShell(() => {
+    const proc = makeProc({ output: 'hello world', exitCode: 0 })
+    proc.settle()
+    return proc
+  })
+  const { ctx, registered } = makeCtx({ shell })
+  registerBackgroundTools(ctx, { waitMsBeforeAsync: 25 }, NO_POLICY_SEAM)
+  const tool = registered.at(-1)
+  const { exec } = makeExec()
+  const out = await tool.execute({ command: 'echo hello' }, exec)
+  assert.ok(out.includes('Command finished (exit code 0)'), out)
+  assert.equal(ctx.get('jobs').started.length, 0)
+  assert.equal(shell.started.length, 1)
+  const spec = shell.resolvedSpecs.at(-1)
+  assert.equal(spec.onExpiry, 'none', 'promoted jobs own their lifetime; no executor deadline')
+  assert.equal(spec.signal, exec.signal, 'the caller signal rides the request until promotion commits')
+})
+
+await test('modern executor promotes long commands through async execute', async () => {
+  const shell = makeExecuteShell(() => makeProc({ output: 'step\n', observed: { stdout: { readFrom: (from) => ({ text: 'step\n'.slice(from), nextOffset: 5, lossy: false }) } } }))
+  const { ctx, registered } = makeCtx({ shell, jobs: makeJobs({ modern: true }) })
+  registerBackgroundTools(ctx, { waitMsBeforeAsync: 25 }, NO_POLICY_SEAM)
+  const tool = registered.at(-1)
+  const { exec } = makeExec()
+  const out = await tool.execute({ command: 'long-build' }, exec)
+  assert.ok(out.includes('[Command moved to background]'), out)
+  const job = ctx.get('jobs').started[0]
+  assert.equal(job.spec.owner, exec.agent.id)
+  assert.deepEqual(job.spec.output.map((source) => source.channel), ['stdout'])
+  job.hooks.cancel('test')
+  assert.equal(shell.started[0].status, 'killed')
+})
+
+await test('modern executor preparation failure fails loud', async () => {
+  const shell = makeExecuteShell(() => { throw new Error('spawn rejected') })
+  const { ctx, registered } = makeCtx({ shell })
+  registerBackgroundTools(ctx, SYNC_WINDOW_CONFIG, NO_POLICY_SEAM)
+  const tool = registered.at(-1)
+  const { exec } = makeExec()
+  await assert.rejects(
+    tool.execute({ command: 'x' }, exec),
+    /command failed to start: spawn rejected/,
+  )
+})
+
 // --- request stamping --------------------------------------------------------
 
 await test('policy workspace root wins as default workdir and rides the spec', async () => {
@@ -352,7 +520,7 @@ await test('rejected escalation throws and nothing executes', async () => {
   assert.equal(shell.started.length, 0)
 })
 
-await test('non-widening escalation fails closed before any ask', async () => {
+await test('non-widening escalation never asks (rejected, or a silent no-op on modern hosts)', async () => {
   const asks = []
   const approval = { request: async (req) => { asks.push(req); return 'allowed-once' } }
   const shell = makeShell(() => makeProc())
@@ -360,14 +528,25 @@ await test('non-widening escalation fails closed before any ask', async () => {
   registerBackgroundTools(ctx, { waitMsBeforeAsync: 25 }, confiningSeam('danger-full-access', 'D:\\DEEPSEEK'))
   const tool = registered.at(-1)
   const { exec } = makeExec()
-  await assert.rejects(
-    tool.execute(
+  // Host dialect: pre-0.1.x hosts reject a non-widening target outright; dsh
+  // 0.1.x+ returns the call's effective mode without an approval ask. Either
+  // way the human is never asked and the call never widens beyond effective.
+  let outcome
+  try {
+    await tool.execute(
       { command: 'x', sandbox_permissions: 'danger-full-access', justification: 'same mode' },
       exec,
-    ),
-    /not strictly wider/,
-  )
+    )
+    outcome = 'resolved'
+  } catch (err) {
+    outcome = err instanceof Error ? err.message : String(err)
+  }
   assert.equal(asks.length, 0)
+  if (outcome === 'resolved') {
+    assert.equal(shell.resolvedSpecs.at(-1).sandboxPolicy.mode, 'danger-full-access', 'effective mode echoed unchanged')
+  } else {
+    assert.match(outcome, /not strictly wider/)
+  }
 })
 
 // --- fail-loud branches ------------------------------------------------------

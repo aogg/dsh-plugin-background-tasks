@@ -8,7 +8,7 @@ import { realpathSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { resolveBackgroundTasksConfig, BACKGROUND_TASKS_DEFAULTS } from '../lib/config.js'
-import { processOutcome, raceCompletion, renderProcessRead, resolveWorkdir } from '../lib/shell-exec.js'
+import { denialFlushText, isSessionScopedJobRegistry, processOutcome, raceCompletion, renderProcessRead, resolveWorkdir, shellJobOutputSources } from '../lib/shell-exec.js'
 import { codeFence } from '../lib/format.js'
 
 const failures = []
@@ -161,6 +161,55 @@ await test('pending hint lands below denial markers', () => {
     true,
   )
   assert.ok(text.indexOf('escalation available') < text.indexOf('Job still in progress'))
+})
+
+// --- registry dialect & modern output sources -------------------------------
+
+await test('registry exposing readAt is session-scoped (0.1.7+ dialect)', () => {
+  assert.equal(isSessionScopedJobRegistry({ readAt: () => ({}) }), true)
+})
+
+await test('registry without readAt is the legacy Agent-owner dialect', () => {
+  assert.equal(isSessionScopedJobRegistry({ start() {}, list() {} }), false)
+})
+
+await test('output sources wrap the observed stdout/stderr offset readers', () => {
+  const reads = []
+  const running = {
+    observed: {
+      stdout: { readFrom: (from) => { reads.push(['stdout', from]); return { text: 'out', nextOffset: 3, lossy: false } } },
+      stderr: { readFrom: (from) => { reads.push(['stderr', from]); return { text: 'err', nextOffset: 3, lossy: true, spillPath: '/spill' } } },
+    },
+  }
+  const sources = shellJobOutputSources(running)
+  assert.deepEqual(sources.map((s) => s.channel), ['stdout', 'stderr'])
+  assert.deepEqual(sources[0].read(0), { text: 'out', nextOffset: 3, lossy: false })
+  assert.deepEqual(sources[1].read(2), { text: 'err', nextOffset: 3, lossy: true, spillPath: '/spill' })
+  assert.deepEqual(reads, [['stdout', 0], ['stderr', 2]])
+})
+
+await test('executor without observed streams yields no pull sources', () => {
+  assert.deepEqual(shellJobOutputSources({}), [])
+  assert.deepEqual(shellJobOutputSources({ observed: {} }), [])
+})
+
+// --- denialFlushText --------------------------------------------------------
+
+await test('denied process yields the denial flush with marker only', () => {
+  const text = denialFlushText({ mode: 'workspace-write', denied: true }, false)
+  assert.ok(text.startsWith('\n'))
+  assert.ok(text.includes('[sandbox: file access denied under workspace-write mode]'))
+  assert.ok(!text.includes('escalation available'))
+})
+
+await test('denied process with advertised escalation gains the hint', () => {
+  const text = denialFlushText({ mode: 'workspace-write', denied: true }, true)
+  assert.ok(text.includes('[sandbox: escalation available'))
+})
+
+await test('non-denied process flushes nothing', () => {
+  assert.equal(denialFlushText(undefined, true), undefined)
+  assert.equal(denialFlushText({ mode: 'workspace-write', denied: false }, true), undefined)
 })
 
 // --- raceCompletion --------------------------------------------------------
